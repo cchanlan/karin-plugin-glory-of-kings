@@ -1865,7 +1865,7 @@ export function decideHint(data, afterMin = 3) {
       reason: '还没进对局'
     };
   }
-  if (!isWatchableMode(gaming.gameType)) {
+  if (!isWatchableMode(gaming.gameType, gaming)) {
     return {
       action: 'drop',
       minutes: -1,
