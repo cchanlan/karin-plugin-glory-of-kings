@@ -1,5 +1,6 @@
 import { logger } from "node-karin";
 import crypto from 'node:crypto';
+import { withCampResponseStatus } from './campResponse.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import fetch from 'node-fetch';
@@ -1060,7 +1061,7 @@ class CampResponseReader {
       };
     }
     try {
-      const parsed = parseJson(payloadText);
+      const parsed = withCampResponseStatus(parseJson(payloadText), returnCode, returnMsg);
       logger.debug('[王者接口] 响应解析结果', {
         endpoint: context.endpoint || '',
         method: context.method || '',
