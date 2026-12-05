@@ -484,19 +484,25 @@ export class WatchBattle extends Plugin {
    *    两条的账号占用/中断确认逻辑必须一模一样，不然又会长出两套行为。
    *
    * @param {object} body `/api/start` 的请求体（不含 owner）
-   * @param {object} opts `label` 显示名、`replace` 是否已确认中断、`canWatch` 这一路现在有没有空闲账号
+   * @param {object} opts `label` 显示名、`replace` 是否已确认中断、`canWatch` 这一路现在有没有空闲账号、`quoteId` 对应的开播提示或指令消息
    * @returns {Promise<boolean>} **真开起来了**返回 true（供 `confirmReplace` 决定要不要清待确认请求）。
    *   ⚠️ 别改成返回 `e.reply` 的返回值 —— 那是消息段对象，恒为真，失败也会被当成成功。
    */
   async launch(e, body, {
     label = '',
     replace = false,
-    canWatch
+    canWatch,
+    quoteId = ''
   } = {}) {
     const payload = {
       ...body,
       owner: String(e.userId || '')
     };
+    const replyId = quoteId || e.messageId || '';
+    // 引用属于本次开播的消息，等待接口期间其他人的开播不能改掉它。
+    const replyLive = text => replyId
+      ? e.reply([segment.reply(replyId), segment.text(text)], { reply: false })
+      : e.reply(text, { reply: true });
 
     // ⚠️⚠️ 「正在开播…稍等」**只在这一路真有可能开起来的时候说**（2026-10-05 修）。
     //    `/api/start` 成功那条路要等首帧（最长一分钟），所以必须先安抚一句；
@@ -533,7 +539,7 @@ export class WatchBattle extends Plugin {
         return false;
       }
       if (res?.code === 'no-account') {
-        await this.askReplace(e, payload, res, label);
+        await this.askReplace(e, payload, res, label, replyId);
         return false;
       }
       // 其余失败：服务端已经把人话原因带回来了（「这个人现在不能被观战」之类），原样转达
@@ -552,24 +558,21 @@ export class WatchBattle extends Plugin {
 
     // ⭐ 每一路一个**独立网址**（带房间号），两个人可以同时看不同的对局
     // ⚠️ 发 http + https 两条（先点 http 保零上行，黑屏再点 https）—— 见 liveLinks 的注释
-    const links = liveLinks(res.url || '/');
+    const name = res.nick || payload.nick || label || '这场对局';
+    const links = `正在观战「${name}」\n${liveLinks(res.url || '/')}`;
     // ⚠️ 复用别人已经开好的那一局时**不要再报「稍等」**（2026-10-05 修）：
     //    画面早就在推了，服务端也**不会**回 pending，这时说「画面马上就来」是骗人的。
     //    （原先没管 reused，用户看到「正在开播…稍等」其实是别人开的那一路，
     //      而且没有 pending 字段、连那句「最长等 1 分钟」都没有 —— 就是这个原因。）
     if (res.reused) {
-      await e.reply(`这一局已经有人在播了，直接看这一路\n${links}`, {
-        reply: shouldQuote()
-      });
+      await replyLive(`${links}\n这一局已经有人在播了，直接看这一路`);
       return true;
     }
-    await e.reply(
+    await replyLive(
     // ⚠️ 别报「开局约 2 分钟」这种假数 —— 后台只知道「这一刻还没拿到画面」，
     //    跟开局多久无关（实测有一局开局 175 秒了照样要等 75 秒）。
     //    只说「在等画面 + 通常多快」，别替营地编理由。
-    res.pending ? `${links}\n画面马上就来，最长等 1 分钟左右` : links, {
-      reply: shouldQuote()
-    });
+    res.pending ? `${links}\n画面马上就来，最长等 1 分钟左右` : links);
     return true;
   }
 
@@ -580,7 +583,7 @@ export class WatchBattle extends Plugin {
    * ⚠️ 待确认请求存在 `pendingReplace` 里，用户点按钮/发「确认中断」时原样重发 ——
    *    不用让他重新报一遍编号。
    */
-  async askReplace(e, payload, res, label = '') {
+  async askReplace(e, payload, res, label = '', quoteId = '') {
     const occupied = Array.isArray(res?.occupied) ? res.occupied : [];
     if (!occupied.length) {
       // 没有房间占着 → 是真的没空闲账号，别问「中断」这种不存在的事
@@ -590,7 +593,8 @@ export class WatchBattle extends Plugin {
     }
     rememberPending(e, {
       payload,
-      label
+      label,
+      quoteId
     });
     const who = occupied.map(o => `「${o.nick || o.rid}」`).join('、');
     const name = label || payload.nick || '这一路';
@@ -627,7 +631,8 @@ export class WatchBattle extends Plugin {
     });
     const ok = await this.launch(e, pend.payload, {
       label: pend.label,
-      replace: true
+      replace: true,
+      quoteId: pend.quoteId
     });
     // 成功了才清；失败（launch 内部已把原因回给用户）保留着，重发「确认中断」能再来一次
     if (ok) dropPending(e);
@@ -917,7 +922,8 @@ export class WatchBattle extends Plugin {
       nick: still.nick || still.campNick || hint.nick
     }, {
       label: still.nick || still.campNick || hint.nick,
-      canWatch: still.canWatch
+      canWatch: still.canWatch,
+      quoteId: wantNick ? refId : ''
     });
   }
 
