@@ -1,3 +1,4 @@
+import { createBattleVisibilityRouter } from './battleVisibility.js'
 import { logger } from "node-karin";
 import crypto from 'node:crypto';
 import { withCampResponseStatus } from './campResponse.js';
@@ -1507,6 +1508,8 @@ class CampAuthSession {
  *
  * 这一层只管「怎么把请求发出去、失败了怎么办」，不知道任何具体业务端点。
  */
+const battleVisibility = createBattleVisibilityRouter()
+
 class CampTransport {
   #rateLimiter;
   #signer;
@@ -1741,6 +1744,11 @@ class CampTransport {
           });
           continue;
         }
+        if (decision.action === 'next-observer') {
+          logger.debug('[王者接口] 当前观察账号不可见战绩，继续检查其余已授权候选')
+          continue
+        }
+
         if (decision.action === 'retry') {
           lastError = decision.error;
           if (decision.mark) {
@@ -1887,6 +1895,11 @@ class CampTransport {
     // options.accountId：只发**指定的那一个**账号、不轮转。签到这类
     // 「状态绑在具体账号上」的接口必须走它，否则会读到 / 改到别的号。
     const candidates = options.accountId ? this.#auth.candidatesForAccount(options.accountId) : this.#auth.candidates(targetUserId, requesterBotUserId, options);
+    if (endpoint === '/game/morebattlelist' || endpoint === '/game/battledetail') {
+      const ordered = battleVisibility.order(candidates, targetUserId, requesterBotUserId)
+      candidates.splice(0, candidates.length, ...ordered)
+    }
+
     if (!candidates.length) {
       throw new AuthConfigError('未找到可用的营地登录态，请先完成营地登录，或在账号池中配置一个可用的全局账号');
     }
@@ -1928,7 +1941,7 @@ class CampTransport {
         describeHttpError: (response, data) => `HTTP ${response.status}: ${data.message || data.returnMsg || response.statusText}`,
         logLabel: '[王者接口] 请求参数调试'
       }),
-      onBusinessCode: (data, candidate) => {
+      onBusinessCode: (data, candidate, { isLast }) => {
         const businessCode = Number(data?.returnCode);
         const kind = classifyBusinessCode(businessCode);
 
@@ -1999,6 +2012,12 @@ class CampTransport {
             value: data
           };
         }
+        if (endpoint === '/game/morebattlelist' && Number(data?.returnCode) === 0) {
+          battleVisibility.observe(targetUserId, requesterBotUserId, candidate.auth.userId, data)
+          // 当前候选由原有归属/隐私规则生成；所有候选都不可见才返回隐藏结果。
+          if (data?.data?.invisible === true && !isLast) return { action: 'next-observer' }
+        }
+
         return {
           action: 'success'
         };
