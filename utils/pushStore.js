@@ -1973,10 +1973,12 @@ export function resolveOnlineSince(onlineTime, nowSec, observed = false) {
  *
  * @param {Array<object>} list 战绩列表（倒序）
  * @param {number|string} sinceTime 起始时间戳（秒），一般是本次上线时刻
- * @returns {{count:number, win:number, lose:number, scoreFrom:number, scoreTo:number,
+ * @returns {{count:number, win:number, lose:number, scoreFrom:number, scoreTo:number, peakPlayed:number,
  *            jobFrom:string, starFrom:number, jobNumFrom:number,
  *            jobTo:string, jobNumTo:number, starTo:number, jobSwitchWin:number}}
  *   jobFrom/starFrom 与 jobTo/starTo 是本次在线前后的段位与星数，全娱乐模式（无排位场次）时 jobTo 为空；
+ *   peakPlayed 是本次真正打过巅峰赛的场次数，用来区分“只打排位、巅峰分原样带在战绩里”
+ *   和“打了几局巅峰但净变化为 0”；
  *   jobSwitchWin 是「编号变成终点编号那一局」的胜负（1 胜 / 2 负 / 0 取不到），
  *   用来判升段还是掉段——只看首尾星数会被「升段后又赢几局」骗到
  */
@@ -1990,6 +1992,15 @@ export function summarizeSession(list = [], sinceTime = 0, prevSnapshot = null) 
   const withScore = played.filter(item => toInt(item?.newMasterMatchScore) > 0);
   const earliest = withScore[withScore.length - 1];
   const newest = withScore[0];
+  // 排位局也会带上当前巅峰分（old === new），只看 scoreFrom === scoreTo 分不出
+  // “全是排位”与“打了几局巅峰但一胜一负回到原点”。数一下真正打过巅峰赛的场次，
+  // 下线总结据此决定分数没变时是否仍显示巅峰分行。
+  const peakPlayed = played.filter(item => {
+    if (/巅峰/.test(String(item?.mapName || ''))) return true;
+    const from = toInt(item?.oldMasterMatchScore);
+    const to = toInt(item?.newMasterMatchScore);
+    return from > 0 && to > 0 && from !== to;
+  }).length;
 
   // 段位星数：取本次期间最早/最新一场带段位的场次（排位局才有 roleJobName）。
   // 起点要用「最早一场之前那局」的快照才是本次开始前的星数；取不到（翻页翻没了）
@@ -2048,6 +2059,7 @@ export function summarizeSession(list = [], sinceTime = 0, prevSnapshot = null) 
     lose,
     scoreFrom: toInt(earliest?.oldMasterMatchScore),
     scoreTo: toInt(newest?.newMasterMatchScore),
+    peakPlayed,
     jobFrom,
     starFrom,
     jobNumFrom,
@@ -2241,14 +2253,22 @@ export function formatStarChange(session = {}) {
 }
 
 /**
- * 巅峰分变化的一行文案。判据是 from != to：
- * 排位赛场次也会带上当前巅峰分，只是前后相等（详见文件头第 2 点）。
- * @returns {{text:string, icon:string, tone:'up'|'down'}|null}
+ * 巅峰分变化的一行文案。排位赛场次也会带上当前巅峰分，只是前后相等（详见文件头第 2 点）；
+ * 所以只有本轮确实打过巅峰赛（peakPlayed > 0）时，分数没变才显示 flat 行，纯排位继续不占一行。
+ * @returns {{text:string, icon:string, tone:'up'|'down'|'flat'}|null}
  */
 export function formatScoreDelta(session = {}) {
   const from = toInt(session.scoreFrom);
   const to = toInt(session.scoreTo);
-  if (from <= 0 || to <= 0 || from === to) return null;
+  if (from <= 0 || to <= 0) return null;
+  if (from === to) {
+    if (toInt(session.peakPlayed) <= 0) return null;
+    return {
+      text: `巅峰分 ${to}（分数没变）`,
+      icon: '⭐',
+      tone: 'flat'
+    };
+  }
   const diff = to - from;
   return {
     text: `巅峰分 ${from} → ${to} (${diff > 0 ? '+' : ''}${diff})`,
