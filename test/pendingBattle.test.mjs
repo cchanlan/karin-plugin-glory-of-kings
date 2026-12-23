@@ -131,7 +131,7 @@ function harness (nowSec, archive = [], sendOk = true) {
   })
   host.resolveDisplayName = async () => '测试玩家'
   host.groupNickOf = async () => ''
-  host.send = async (qq, value, text) => { messages.push(text); return sendOk }
+  host.send = async (qq, value, text) => { messages.push(typeof text === 'function' ? await text('test-group', null) : text); return sendOk }
   return { host, messages, patches, loaded }
 }
 test('宿主真实方法：17:22待结算落盘离线；20:38旧局不串进新会话', async () => {

@@ -902,33 +902,38 @@ export class GameRecordPush extends Plugin {
 
     // 三条播报（打完、开局、上下线）现在都不 @ 本人，一律把玩家名写进文案。
     // @ 会给订阅者刷一条红点提醒，而他自己刚打完那局最清楚，真正需要认人的是群里其他人。
-    const name = await this.resolveDisplayName(qq, sub);
+    //
+    // 多群订阅共用一次对局查询与详情图，但群名片按群不同：send() 会逐群把目标群交给
+    // 下面的文案构造器，每到一个群再取该群的名片，不能先算一份再复制给所有群。
     // 战绩播报和上下线补群名片；开局提醒（sendHint）不补——那段文案被 #营地开播 的引用匹配依赖
-    const nameWithNick = withGroupNick(name, await this.groupNickOf(qq, sub));
+    const milestone = fresh.length ? streakMilestone(calcStreak(data.list), sub.lastStreakKey) : null;
 
     // 两件事凑在同一轮时合并成一条消息发。
     // 连着打排位时「上一局结算」和「下一局开局」几乎总是同一轮被读到，
     // 分两条发就是一轮刷两条，合并后阅读顺序也更顺（先说打完什么，再说又开了一局）。
     // 合并后名字已经写在战绩那段的开头，开局那段就不再重复。
-    const blocks = [];
-    if (fresh.length) {
-      // 出了图就用精简文案：KDA / 评分 / 时长图里都有，文字只留图上没有的巅峰分与段位变化
-      blocks.push(this.buildBattleMessage(fresh, data.list, heroMap, !!detailImage, nameWithNick));
-    }
-    if (needGaming) {
-      blocks.push(`${fresh.length ? '—— 又开了一局 ——\n' : ''}${formatGamingText(data.gaming, heroMap, fresh.length ? '' : name)}`);
-    }
-
-    // 连胜/连败里程碑。只有真出了新战绩才算——纯开局那轮的连胜数和上一轮完全一样，
-    // 在那里播一次就是同一件事说两遍。算出的 key 无论播不播都要写回订阅项（见下面的 patch）
-    const milestone = fresh.length ? streakMilestone(calcStreak(data.list), sub.lastStreakKey, name) : null;
-    if (milestone?.text) blocks.push(milestone.text);
+    const buildText = async (groupId, group) => {
+      const name = await this.resolveDisplayName(qq, sub, groupId, group);
+      const nameWithNick = fresh.length ? withGroupNick(name, await this.groupNickOf(qq, groupId, group)) : name;
+      const blocks = [];
+      if (fresh.length) {
+        // 出了图就用精简文案：KDA / 评分 / 时长图里都有，文字只留图上没有的巅峰分与段位变化
+        blocks.push(this.buildBattleMessage(fresh, data.list, heroMap, !!detailImage, nameWithNick));
+      }
+      if (needGaming) {
+        blocks.push(`${fresh.length ? '—— 又开了一局 ——\n' : ''}${formatGamingText(data.gaming, heroMap, fresh.length ? '' : name)}`);
+      }
+      // 连胜/连败里程碑。只有真出了新战绩才算——纯开局那轮的连胜数和上一轮完全一样，
+      // 在那里播一次就是同一件事说两遍。算出的 key 无论播不播都要写回订阅项（见下面的 patch）
+      if (milestone?.text) blocks.push(milestone.text);
+      return blocks.join('\n');
+    };
 
     // 有详情图时就不再附英雄头像了，两张图挤在一条消息里没必要。
     // 开局提醒（纯开局那轮没有 fresh，newest 为 undefined）也因此不带头像——
     // 群友反馈开局连头像图太多，只发文字；详情图没出来的战绩推送仍回退到头像。
     const iconUrl = detailImage ? '' : newest?.heroIcon || '';
-    const sent = await this.send(qq, sub, blocks.join('\n'), {
+    const sent = await this.send(qq, sub, buildText, {
       iconUrl,
       image: detailImage
     });
@@ -982,29 +987,32 @@ export class GameRecordPush extends Plugin {
     }
 
     // 上下线都是给群友看的，不 @ 本人，名字写进文案。
-    // 群里再加上该群的群名片：不 @ 的时候群名片比营地昵称更好认
-    const baseName = roleName || (await this.resolveDisplayName(qq, sub));
-    const name = withGroupNick(baseName, await this.groupNickOf(qq, sub));
-    let text;
-    if (kind === 'online') {
-      text = formatOnlineText('online', {
-        name,
-        gameOnline: state.gameOnline
-      });
-    } else {
+    // 群里再加上该群的群名片：不 @ 的时候群名片比营地昵称更好认。
+    // 多群订阅的群名片不同，所以归档只准备一次，文案在 send() 里按目标群分别拼。
+    const since = kind === 'offline' && String(campId || '') === String(sub.campId || '') ? Number(sub.onlineSince) || 0 : 0;
+    // 合并同一营地号的持久归档；取数失败不代表本次没有战绩，不额外请求接口。
+    const session = kind === 'offline' && since > 0 ? summarizeOfflineSession(data?.list, since, loadArchive(campId)) : null;
+    const pendingBattle = kind === 'offline' && since > 0 && hasPendingBattle(sub, data, nowSec);
+    const buildText = async (groupId, group) => {
+      const baseName = roleName || (await this.resolveDisplayName(qq, sub, groupId, group));
+      const name = withGroupNick(baseName, await this.groupNickOf(qq, groupId, group));
+      if (kind === 'online') {
+        return formatOnlineText('online', {
+          name,
+          gameOnline: state.gameOnline
+        });
+      }
       // 本次在线时长用自己记的上线时刻算：营地的 offlineTime 刚下线时不会立刻更新，
       // 拿它相减会得负数（实测 1557825900：gameOnline 已是 0，offlineTime 仍早于 onlineTime）
-      const since = String(campId || '') === String(sub.campId || '') ? Number(sub.onlineSince) || 0 : 0;
-      text = formatOnlineText('offline', {
+      return formatOnlineText('offline', {
         name,
         durationSec: since > 0 ? nowSec - since : 0,
-        // 合并同一营地号的持久归档；取数失败不代表本次没有战绩，不额外请求接口。
-        session: since > 0 ? summarizeOfflineSession(data?.list, since, loadArchive(campId)) : null,
-        pendingBattle: since > 0 && hasPendingBattle(sub, data, nowSec),
+        session,
+        pendingBattle,
         catchupEnabled: sub.battle !== false
       });
-    }
-    const sent = await this.send(qq, sub, text);
+    };
+    const sent = await this.send(qq, sub, buildText);
     if (!sent) return;
     mergeSubState(qq, {
       lastOnlineState: String(state.gameOnline),
@@ -1118,9 +1126,13 @@ export class GameRecordPush extends Plugin {
   async sendGamingFallback(qq, sub, data, heroMap = {}) {
     const gaming = data?.gaming;
     if (!gaming) return;
-    const name = await this.resolveDisplayName(qq, sub);
-    const text = formatGamingText(gaming, heroMap, name);
-    const ok = await this.send(qq, sub, text);
+    // 这是纯开局提醒，按原规则不加群名片；但缺营地昵称时，成员名仍按目标群分别取，
+    // 避免把主群的群昵称复制到其它群。
+    const buildText = async (groupId, group) => {
+      const name = await this.resolveDisplayName(qq, sub, groupId, group);
+      return formatGamingText(gaming, heroMap, name);
+    };
+    const ok = await this.send(qq, sub, buildText);
     if (!ok) {
       // ⚠️ 失败**不重试**（调用方照常记去重键收手）：这条兜底是一次性的补充播报，
       //    重试意味着 checkAll 和 hintTick 两路各补发一条 —— 那正是本次要消灭的刷屏。
@@ -1383,8 +1395,11 @@ export class GameRecordPush extends Plugin {
     const campId = String(sub.campId || '');
     if (!battleID || !campId) {
       // 战绩缺少局号时只报开局，避免把好友缓存中的旧局记成当前局。
-      const name = await this.resolveDisplayName(qq, sub);
-      return this.send(qq, sub, formatGamingText(gaming, heroMap, name));
+      const buildText = async (groupId, group) => {
+        const name = await this.resolveDisplayName(qq, sub, groupId, group);
+        return formatGamingText(gaming, heroMap, name);
+      };
+      return this.send(qq, sub, buildText);
     }
     // ⚠️⚠️ **名字优先用营地实时返回的角色名**（2026-10-05 修）。
     //    原先写的是 `sub.roleName || 群名片`，而 `#营地开播` 回话时用的是
@@ -1395,7 +1410,6 @@ export class GameRecordPush extends Plugin {
     //    于是同一个人出现两个名字，看着像「提示开播这个人、却开了另外一个人」。
     //    `coord.nick` 就是 `/api/friends` 那一行的名字，跟开播那边**同源**，用它就一致了。
     const campName = String(coord?.nick || coord?.campNick || '').trim();
-    const name = campName || sub.roleName || (await this.resolveDisplayName(qq, sub));
     // 顺手把抓到的角色名补进订阅表：订阅时没抓到 roleName 的，这里补上之后
     // 后面的提示、以及别处用 `sub.roleName` 的地方就都准了
     if (campName && campName !== String(sub?.roleName || '')) {
@@ -1414,9 +1428,16 @@ export class GameRecordPush extends Plugin {
     //    （见 apps/watchBattle.js 的 startHinted）。而文案这边会把名字里的私有区图标
     //    和不可见字符洗掉（营地昵称里很常见）—— 两边不同源时，昵称带图标的号就会出现
     //    「引用着提示发 #营地开播，却提示找不到/开成别人」。所以先洗一次，两边都用它。
-    const display = name ? normalizeName(name) : '';
-    const text = formatGamingHintText(gaming, heroMap, display, minutes);
-    const ok = await this.send(qq, sub, text);
+    const fixedName = campName || String(sub.roleName || '');
+    const fixedDisplay = fixedName ? normalizeName(fixedName) : '';
+    const displayByGroup = new Map();
+    const buildText = async (groupId, group) => {
+      const name = fixedName || (await this.resolveDisplayName(qq, sub, groupId, group));
+      const display = name ? normalizeName(name) : '';
+      displayByGroup.set(String(groupId), display);
+      return formatGamingHintText(gaming, heroMap, display, minutes);
+    };
+    const ok = await this.send(qq, sub, buildText);
     if (!ok) return false;
 
     // 记坐标给「#营地开播」用。battleID + campId 定位这一场，
@@ -1430,8 +1451,8 @@ export class GameRecordPush extends Plugin {
             groupId: gid,
             battleID,
             campId,
-            // ⚠️ 用洗净后的名字，和上面文案里显示的**完全一致**（引用开播按它匹配）
-            nick: display,
+            // ⚠️ 用该群文案里洗净后的名字，两边必须**完全一致**（引用开播按它匹配）
+            nick: displayByGroup.get(String(gid)) || fixedDisplay,
             // ⚠️ 这四个是 `#营地开播` 复查/取流的关键：缺了 owners 它会退化成查全部账号
             watcher: String(coord?.watcher || ''),
             owners: Array.isArray(coord?.owners) ? coord.owners.map(String) : [],
@@ -1537,11 +1558,11 @@ export class GameRecordPush extends Plugin {
    *
    * 多群时**只要有一个群发成功就算成功**：游标由调用方按返回值推进，
    * 一个群发失败（被踢、群解散）不该让整条消息在其它群反复重推。
-   * 图片只下载一次，多个群复用同一个消息段。
+   * 图片只下载一次，多个群复用同一个消息段；文案可以是函数，逐群按该群名片构造。
    *
    * @param {string} qq 订阅者，只用于日志
    * @param {string|string[]|object} target 群号、群号数组，或订阅项本身
-   * @param {string} text 文案
+   * @param {string|Function} text 文案，或 `(groupId, bot) => Promise<string>|string`
    * @param {object} [opts]
    * @param {string} [opts.iconUrl] 英雄头像 URL，没有详情图时才用
    * @param {object} [opts.image] 已渲染好的图片消息段（战绩详情图）
@@ -1558,16 +1579,15 @@ export class GameRecordPush extends Plugin {
       logger.debug(`[王者推送] ${qq} 没有推送群，跳过`);
       return false;
     }
-    const message = [];
+    // 图片是主体，文案放在图片下方；图片下载一次后复用，文案由各群分别拼。
+    const media = [];
     if (image) {
-      message.push(image);
+      media.push(image);
     } else if (iconUrl) {
       // getLocalImage 带 md5 缓存与占位图识别，同一个英雄头像只会真正下载一次
       const icon = await getLocalImage(iconUrl);
-      if (icon) message.push(segment.image(resourceUrl(icon)));
+      if (icon) media.push(segment.image(resourceUrl(icon)));
     }
-    // 图片是主体，文案放在图片下方；无图时仍只发送原文案。
-    message.push(text);
 
     let ok = 0;
     for (const groupId of groups) {
@@ -1577,7 +1597,8 @@ export class GameRecordPush extends Plugin {
           logger.warn(`[王者推送] 取不到群 ${groupId}，跳过 ${qq}`);
           continue;
         }
-        await sendGroup(groupId, message, group);
+        const groupText = typeof text === 'function' ? await text(groupId, group) : text;
+        await sendGroup(groupId, [...media, groupText], group);
         ok += 1;
         logger.mark(`[王者推送] 已推送给 ${qq}@群${groupId}${image ? '（含详情图）' : ''}`);
       } catch (error) {
@@ -1594,23 +1615,26 @@ export class GameRecordPush extends Plugin {
    * 所以订阅项里缓存一份（checkOnline 每轮、出详情图时顺手更新）。
    * 一次都没拿到过时退回 QQ 的群名片 / 昵称，最后退到 QQ 号。
    */
-  async resolveDisplayName(qq, sub) {
+  async resolveDisplayName(qq, sub, groupId, bot) {
     if (sub?.roleName) return String(sub.roleName);
 
-    // pickGroupSafe / resolveMemberName 负责跨适配器的 ID 形态：
-    // 官bot 的群号是 openid、user_id 是 appid:openid，Number() 一律 NaN
-    // 多群订阅取第一个群问名字就够——群名片可能各群不同，但这只是拿不到营地昵称时的兜底
-    return resolveMemberName(await resolveGroupBot(subGroups(sub)[0]), subGroups(sub)[0], qq);
+    // resolveGroupBot / resolveMemberName 负责跨适配器的 ID 形态：
+    // 官bot 的群号是 openid、user_id 是 appid:openid，Number() 一律 NaN。
+    // 这是拿不到营地昵称时的兜底，所以必须用当前目标群取成员名，不能借主群。
+    const gid = String(groupId || '');
+    const target = bot || (gid ? await resolveGroupBot(gid) : null);
+    return resolveMemberName(target, gid, qq);
   }
 
   /**
-   * 这个 QQ 在主群的群名片。多群订阅时只取第一个群（和上面 resolveDisplayName 同口径），
-   * 因为一条推送只算一份文案、发到所有群。
+   * 这个 QQ 在指定目标群的群名片。调用方必须传当前发送群，不能复用主群结果。
+   * @param {string} groupId 当前发送群
+   * @param {object} [bot] 已取到的机器人对象，避免重复 resolveGroupBot
    */
-  async groupNickOf(qq, sub) {
-    const groupId = subGroups(sub)[0];
-    if (!groupId) return '';
-    return nickOf(await getNickMap(groupId, await resolveGroupBot(groupId)), qq);
+  async groupNickOf(qq, groupId, bot) {
+    const gid = String(groupId || '');
+    if (!gid) return '';
+    return nickOf(await getNickMap(gid, bot || (await resolveGroupBot(gid))), qq);
   }
 }
 

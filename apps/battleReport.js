@@ -207,16 +207,12 @@ export class BattleReport extends Plugin {
   }
 
   /**
-   * 组装一份报告的模板数据。
+   * 拉取并汇总一次战绩。多群订阅共用这份查询结果，避免每换一个群就重新翻页。
    * @returns {Promise<object|null|{degraded:true}>} 区间内没有对局时返回 null（不出空图）；
    *          战绩**没拉全**时返回 `{ degraded: true }` —— 与「确实没打」必须分开，
    *          否则用户拿到的是「今天还没有对局记录」这种确定性结论（见下方 collectBattles 处注释）
    */
-  async buildView(campId, qq, kind, {
-    roleName = '',
-    qq: ownerQQ = '',
-    e = null
-  } = {}) {
+  async loadReport(campId, qq, kind) {
     const nowMs = Date.now();
     const {
       fromSec,
@@ -255,27 +251,62 @@ export class BattleReport extends Plugin {
       prevSnapshot: collected.prevSnapshot
     });
     if (!report.count) return null;
-
-    // 发到群里的报告，游戏名后面补群名片；私聊没有群名片，保持原样。
-    // 推送是多群共用一张图，只能取主群的名片（和 gameRecordPush 的口径一致）
-    const baseName = roleName || this.cachedName(ownerQQ || qq);
-    let displayName = baseName;
-    if (e?.isGroup) {
-      const nickMap = await getNickMap(e.groupId, e.bot);
-      displayName = withGroupNick(baseName, nickOf(nickMap, ownerQQ || qq));
-    }
-    return buildReportView(report, {
+    return {
       kind,
+      nowMs,
       fromSec,
       toSec,
       scopeText,
-      nowMs,
       coveredFrom: collected.coveredFrom,
       truncated: collected.truncated,
+      report
+    };
+  }
+
+  /**
+   * 用一份已汇总的战绩组装报告模板数据。
+   * 群名片按目标群读取，多群推送时每个群分别组装，不能共用主群名片。
+   */
+  async buildViewFromReport(loaded, {
+    roleName = '',
+    qq: ownerQQ = '',
+    e = null
+  } = {}) {
+    if (!loaded?.report) return loaded ?? null;
+
+    // 发到群里的报告，游戏名后面补当前群的群名片；私聊没有群名片，保持原样。
+    const baseName = roleName || this.cachedName(ownerQQ);
+    let displayName = baseName;
+    if (e?.isGroup) {
+      const nickMap = await getNickMap(e.groupId, e.bot);
+      displayName = withGroupNick(baseName, nickOf(nickMap, ownerQQ));
+    }
+    return buildReportView(loaded.report, {
+      kind: loaded.kind,
+      fromSec: loaded.fromSec,
+      toSec: loaded.toSec,
+      scopeText: loaded.scopeText,
+      nowMs: loaded.nowMs,
+      coveredFrom: loaded.coveredFrom,
+      truncated: loaded.truncated,
       roleName: displayName,
       // 营地头像要多一次 profile 请求，日报的重点是战绩不是头像，用平台头像就够。
       // 走 getUserAvatar 而不是裸拼 qlogo：官方机器人的 user_id 是 openid，拼出来是张默认图
-      roleIcon: await getUserAvatar(e, ownerQQ || qq, 100)
+      roleIcon: await getUserAvatar(e, ownerQQ, 100)
+    });
+  }
+
+  /** 指令查询入口：单群查询，取一次数据后按当前消息所在群组装。 */
+  async buildView(campId, qq, kind, {
+    roleName = '',
+    qq: ownerQQ = '',
+    e = null
+  } = {}) {
+    const loaded = await this.loadReport(campId, qq, kind);
+    return this.buildViewFromReport(loaded, {
+      roleName,
+      qq: ownerQQ || qq,
+      e
     });
   }
 
@@ -494,9 +525,10 @@ export class BattleReport extends Plugin {
     const campId = getCurrentId(qq) || sub.campId;
     if (!campId) return;
 
-    // 群提前取：发消息要用，取头像也要用（getUserAvatar 靠 group.pickMember 认 openid）。
+    // 群提前取：发消息要用，取头像也要用（getUserAvatar 靠目标 bot 认 openid）。
     // 顺带把「群都取不到」挡在补页和出图之前，省掉注定发不出去的那几次请求。
-    // 多群订阅只出一张图，发到每个还在的群；一个群没了不影响其它群
+    // 多群订阅只查一次战绩，但每个群有各自的群名片：视图和图片按群生成，
+    // 内容完全相同才复用图片；一个群没了不影响其它群。
     const targets = (await Promise.all(subGroups(sub).map(async id => ({
       id,
       group: await resolveGroupBot(id)
@@ -505,32 +537,42 @@ export class BattleReport extends Plugin {
       logger.warn(`[王者${label}] 取不到群 ${subGroups(sub).join('、') || '—'}，跳过 ${qq}`);
       return;
     }
-    const view = await this.buildView(String(campId), String(qq), kind, {
-      roleName: sub.roleName || '',
-      qq,
-      // 推送没有真实消息事件，拿群拼个最小壳子够 getUserAvatar 和群名片用。
-      // isGroup/group_id 是给 buildView 判断「要贴群名片」用的
-      e: {
-        isGroup: true,
-        group_id: targets[0].id,
-        group: targets[0].group
-      }
-    });
+    const loaded = await this.loadReport(String(campId), String(qq), kind);
 
     // 这段时间没打就不发。推一张「0 场」的图纯属刷屏
     // ⚠️ degraded（拉取不全）同样不发 —— 但日志要跟「真没打」分开，否则排查时
     //    只看到一句「无对局」，会以为是用户没上线（2026-10-06 修）
-    if (!view || view.degraded) {
-      if (view?.degraded) logger.warn(`[王者${label}] ${qq} 战绩拉取不完整，本轮跳过`);else logger.debug(`[王者${label}] ${qq} ${resolveRange(kind).scopeText}无对局，跳过`);
+    if (!loaded || loaded.degraded) {
+      if (loaded?.degraded) logger.warn(`[王者${label}] ${qq} 战绩拉取不完整，本轮跳过`);else logger.debug(`[王者${label}] ${qq} ${resolveRange(kind).scopeText}无对局，跳过`);
       return;
     }
-    const image = await this.shot(view);
-    if (!image) return;
+    const rendered = new Map();
     for (const {
       id,
       group
     } of targets) {
       try {
+        const view = await this.buildViewFromReport(loaded, {
+          roleName: sub.roleName || '',
+          qq,
+          // 推送没有真实消息事件，每次按当前目标群拼最小壳子，才能取到该群自己的群名片。
+          e: {
+            isGroup: true,
+            groupId: id,
+            bot: group
+          }
+        });
+        const imageKey = `${view.roleName}\n${view.roleIcon || ''}`;
+        let image = rendered.get(imageKey);
+        if (!image) {
+          image = await this.shot(view);
+          if (!image) {
+            logger.error(`[王者${label}] ${qq}@群${id} 出图失败，跳过`);
+            continue;
+          }
+          rendered.set(imageKey, image);
+        }
+
         // 这里 @ 本人，和战绩/上下线播报的「不 @」是故意不一致的：那几条是打完那一刻的即时播报，
         // 本人最清楚，@ 只是多刷个红点；日报周报是定时发的总结，本人未必在看群，得叫一下。
         // 名字仍然留在文案和图上，群里其他人不点 @ 也认得出是谁
